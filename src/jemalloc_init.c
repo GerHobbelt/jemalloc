@@ -25,7 +25,7 @@
 
 #ifdef JEMALLOC_THREADED_INIT
 /* Used to let the initializing thread recursively allocate. */
-#	define NO_INITIALIZER ((unsigned long)0)
+#	define NO_INITIALIZER ((pthread_t)0)
 #	define INITIALIZER pthread_self()
 static pthread_t malloc_initializer = NO_INITIALIZER;
 #else
@@ -267,18 +267,6 @@ malloc_init_hard_a0_locked(void) {
 	 */
 	if (arena_init(TSDN_NULL, 0, &arena_config_default) == NULL) {
 		return true;
-	}
-
-	if (opt_hpa && !hpa_supported()) {
-		malloc_printf(
-		    "<jemalloc>: HPA not supported in the current "
-		    "configuration; %s.",
-		    opt_abort_conf ? "aborting" : "disabling");
-		if (opt_abort_conf) {
-			malloc_abort_invalid_conf();
-		} else {
-			opt_hpa = false;
-		}
 	}
 
 	malloc_init_state = malloc_init_a0_initialized;
