@@ -1,10 +1,13 @@
 #include "jemalloc/internal/jemalloc_preamble.h"
 
+#include "jemalloc/internal/deferral.h"
 #include "jemalloc/internal/hpa_shard_set.h"
 
 const size_t hpa_shard_set_band_max[HPA_SHARD_SET_NBANDS] = {4 * 1024, 8 * 1024,
     16 * 1024, 32 * 1024, 64 * 1024, 128 * 1024, 256 * 1024, 512 * 1024,
     HUGEPAGE};
+
+hpa_shard_sets_t hpa_shard_sets_global;
 
 /*
  * The largest possible usable size the HPA serves, inclusive.  Small sizes
@@ -217,5 +220,125 @@ hpa_shard_sets_postfork_child(tsdn_t *tsdn, hpa_shard_sets_t *sets) {
 	hpa_shard_sets_for_each_shard(tsdn, sets, hpa_shard_postfork_child);
 	for (unsigned i = sets->nsets; i-- > 0;) {
 		malloc_mutex_postfork_child(tsdn, &sets->sets[i].init_mtx);
+		/* The child has no background threads to defer work to. */
+		sets->sets[i].opts.deferral_allowed = false;
 	}
+}
+
+void
+hpa_shard_sets_set_deferral_allowed(
+    tsdn_t *tsdn, hpa_shard_sets_t *sets, bool deferral_allowed) {
+	for (unsigned i = 0; i < sets->nsets; i++) {
+		hpa_shard_set_t *shard_set = &sets->sets[i];
+		/* Under init_mtx, so that no shard is created with the old one. */
+		malloc_mutex_lock(tsdn, &shard_set->init_mtx);
+		shard_set->opts.deferral_allowed = deferral_allowed;
+		for (unsigned j = 0; j < shard_set->nshards; j++) {
+			hpa_shard_t *shard = (hpa_shard_t *)atomic_load_p(
+			    &shard_set->shards[j], ATOMIC_ACQUIRE);
+			if (shard != NULL) {
+				hpa_shard_set_deferral_allowed(
+				    tsdn, shard, deferral_allowed);
+			}
+		}
+		malloc_mutex_unlock(tsdn, &shard_set->init_mtx);
+	}
+}
+
+void
+hpa_shard_sets_do_deferred_work(tsdn_t *tsdn, hpa_shard_sets_t *sets) {
+	hpa_shard_sets_for_each_shard(tsdn, sets, hpa_shard_do_deferred_work);
+}
+
+uint64_t
+hpa_shard_sets_time_until_deferred_work(tsdn_t *tsdn, hpa_shard_sets_t *sets) {
+	uint64_t time = DEFERRED_WORK_MAX;
+	for (unsigned i = 0; i < sets->nsets; i++) {
+		hpa_shard_set_t *shard_set = &sets->sets[i];
+		for (unsigned j = 0; j < shard_set->nshards; j++) {
+			hpa_shard_t *shard = (hpa_shard_t *)atomic_load_p(
+			    &shard_set->shards[j], ATOMIC_ACQUIRE);
+			if (shard == NULL) {
+				continue;
+			}
+			uint64_t shard_time = hpa_time_until_deferred_work(
+			    tsdn, shard);
+			if (shard_time == DEFERRED_WORK_MIN) {
+				return shard_time;
+			}
+			if (shard_time < time) {
+				time = shard_time;
+			}
+		}
+	}
+	return time;
+}
+
+void
+hpa_shard_sets_flush(tsdn_t *tsdn, hpa_shard_sets_t *sets) {
+	hpa_shard_sets_for_each_shard(tsdn, sets, hpa_shard_flush);
+}
+
+size_t
+hpa_shard_sets_ndirty(hpa_shard_sets_t *sets) {
+	size_t      ndirty = 0;
+	sec_stats_t sec_stats = {0};
+	for (unsigned i = 0; i < sets->nsets; i++) {
+		hpa_shard_set_t *shard_set = &sets->sets[i];
+		for (unsigned j = 0; j < shard_set->nshards; j++) {
+			hpa_shard_t *shard = (hpa_shard_t *)atomic_load_p(
+			    &shard_set->shards[j], ATOMIC_ACQUIRE);
+			if (shard != NULL) {
+				ndirty += psset_ndirty(&shard->psset);
+				sec_stats_merge(
+				    TSDN_NULL, &shard->sec, &sec_stats);
+			}
+		}
+	}
+	return ndirty + (sec_stats.bytes >> LG_PAGE);
+}
+
+static void
+hpa_shard_sets_mtx_stats_accum(
+    tsdn_t *tsdn, mutex_prof_data_t *data, malloc_mutex_t *mtx) {
+	malloc_mutex_lock(tsdn, mtx);
+	malloc_mutex_prof_accum(tsdn, data, mtx);
+	malloc_mutex_unlock(tsdn, mtx);
+}
+
+bool
+hpa_shard_set_shard_stats_merge(tsdn_t *tsdn, hpa_shard_set_t *shard_set,
+    unsigned slot, hpa_shard_stats_t *stats,
+    mutex_prof_data_t mutex_data[mutex_prof_num_hpa_shard_mutexes]) {
+	assert(slot < shard_set->nshards);
+	hpa_shard_t *shard = (hpa_shard_t *)atomic_load_p(
+	    &shard_set->shards[slot], ATOMIC_ACQUIRE);
+	if (shard == NULL) {
+		return true;
+	}
+	hpa_shard_stats_merge(tsdn, shard, stats);
+	hpa_shard_sets_mtx_stats_accum(
+	    tsdn, &mutex_data[hpa_shard_prof_mutex_hpa_shard], &shard->mtx);
+	hpa_shard_sets_mtx_stats_accum(tsdn,
+	    &mutex_data[hpa_shard_prof_mutex_hpa_shard_grow], &shard->grow_mtx);
+	sec_mutex_stats_read(
+	    tsdn, &shard->sec, &mutex_data[hpa_shard_prof_mutex_hpa_sec]);
+	return false;
+}
+
+static void
+hpa_shard_sets_mtx_stats_reset_shard(tsdn_t *tsdn, hpa_shard_t *shard) {
+	malloc_mutex_lock(tsdn, &shard->mtx);
+	malloc_mutex_prof_data_reset(tsdn, &shard->mtx);
+	malloc_mutex_unlock(tsdn, &shard->mtx);
+	malloc_mutex_lock(tsdn, &shard->grow_mtx);
+	malloc_mutex_prof_data_reset(tsdn, &shard->grow_mtx);
+	malloc_mutex_unlock(tsdn, &shard->grow_mtx);
+	sec_mutex_stats_reset(tsdn, &shard->sec);
+}
+
+void
+hpa_shard_sets_mtx_stats_reset(tsdn_t *tsdn, hpa_shard_sets_t *sets) {
+	hpa_shard_sets_for_each_shard(
+	    tsdn, sets, hpa_shard_sets_mtx_stats_reset_shard);
 }
